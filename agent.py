@@ -1,39 +1,23 @@
 import os
 import json
 from dotenv import load_dotenv
-from openai import OpenAI
+import google.generativeai as genai
 from exa_py import Exa
-from pydantic import BaseModel, Field
-from typing import Dict, List, Optional
 
 # Load environment variables from .env file
 load_dotenv()
 
-# Initialize clients
-# Make sure OPENAI_API_KEY is defined in your .env file
-# e.g., OPENAI_API_KEY=sk-proj-...
-openai_client = OpenAI()
+# Initialize Gemini client
+gemini_api_key = os.getenv("GEMINI_API_KEY")
+if gemini_api_key and gemini_api_key != "your_gemini_api_key_here":
+    genai.configure(api_key=gemini_api_key)
+else:
+    print("WARNING: GEMINI_API_KEY is not set correctly in .env file.")
 
 # Initialize Exa client
 exa_api_key = os.getenv("Exa_api", "4b90624d-55ca-46b2-8218-6b72fe2eb860")
 exa = Exa(api_key=exa_api_key)
 
-# ---------------------------------------------------------
-# Define the Pydantic models for OpenAI's structured output
-# ---------------------------------------------------------
-
-class SchemaProperty(BaseModel):
-    type: str = Field(description="The JSON data type, e.g., 'string', 'number', 'boolean', 'array'.")
-    description: Optional[str] = Field(None, description="Description of the property to extract.")
-
-class OutputSchema(BaseModel):
-    type: str = Field(default="object", description="Must be 'object'")
-    properties: Dict[str, SchemaProperty] = Field(description="Dictionary of properties for the schema")
-    required: List[str] = Field(description="List of required property names")
-
-class AgentSearchPlan(BaseModel):
-    search_query: str = Field(description="The optimized search phrase to feed into Exa search. Should be a specific statement or question based on the user's prompt.")
-    output_schema: OutputSchema = Field(description="The JSON output schema describing exactly what data to extract based on the user's intent.")
 
 # ---------------------------------------------------------
 # Main Agent Function
@@ -57,27 +41,24 @@ def deduplicate_results(results_list: list) -> list:
         })
         
     try:
-        response = openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a helpful assistant. You will be given a JSON list of restaurant search results. "
-                        "Your task is to identify and remove duplicates (results that refer to the exact same restaurant, even if from different websites or URLs). "
-                        "Return a JSON object with a single key 'unique_indices' containing a list of integer indices (0-based) of the unique restaurants to keep. "
-                        "If multiple entries refer to the same restaurant, keep the index of the one with the most complete 'extracted_data'."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": json.dumps(items_to_check)
-                }
-            ],
-            response_format={"type": "json_object"}
+        model = genai.GenerativeModel("gemini-2.5-flash")
+        prompt = f"""
+You are a helpful assistant. You will be given a JSON list of restaurant search results. 
+Your task is to identify and remove duplicates (results that refer to the exact same restaurant, even if from different websites or URLs). 
+Return a JSON object with a single key 'unique_indices' containing a list of integer indices (0-based) of the unique restaurants to keep. 
+If multiple entries refer to the same restaurant, keep the index of the one with the most complete 'extracted_data'.
+
+Data to process:
+{json.dumps(items_to_check)}
+"""
+        response = model.generate_content(
+            prompt,
+            generation_config=genai.GenerationConfig(
+                response_mime_type="application/json"
+            )
         )
         
-        parsed = json.loads(response.choices[0].message.content)
+        parsed = json.loads(response.text)
         unique_indices = parsed.get("unique_indices", [])
         
         if not unique_indices:
@@ -94,40 +75,37 @@ def deduplicate_results(results_list: list) -> list:
 
 def execute_agent_search(user_prompt: str, num_results: int = 30):
     print(f"\n[USER PROMPT]: '{user_prompt}' (Requesting up to {num_results} results)")
-    print("Agent is analyzing the prompt and generating a search plan...")
+    print("Agent is analyzing the prompt and generating a search plan using Gemini...")
     
     # 1. Use an LLM to generate the search text and output schema dynamically
     try:
-        response = openai_client.chat.completions.create(
-            model="gpt-4o",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an intelligent Restaurant Search Agent. "
-                        "Your job is to take a user's natural language request about finding restaurants, "
-                        "create an optimized search query for Exa search, "
-                        "and generate a strictly structured JSON Schema to extract the exact data the user is looking for (like restaurant name, address, hours, cuisine, ratings, etc.).\n\n"
-                        "You MUST respond with a valid JSON object containing exactly two keys:\n"
-                        "- 'search_query': a string with the optimized search phrase (e.g., 'asian restaurants open after 10pm near times square')\n"
-                        "- 'output_schema': a JSON schema object describing what data to extract. "
-                        "This output_schema must have 'type': 'object', a 'properties' dictionary where each key has a 'type' (e.g. 'string', 'number') and an optional 'description', and a 'required' array listing required keys."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": user_prompt
-                }
-            ],
-            response_format={"type": "json_object"}
+        model = genai.GenerativeModel("gemini-2.5-flash")
+        prompt = f"""
+You are an intelligent Restaurant Search Agent. 
+Your job is to take a user's natural language request about finding restaurants, 
+create an optimized search query for Exa search, 
+and generate a strictly structured JSON Schema to extract the exact data the user is looking for (like restaurant name, address, hours, cuisine, ratings, etc.).
+
+You MUST respond with a valid JSON object containing exactly two keys:
+- 'search_query': a string with the optimized search phrase (e.g., 'asian restaurants open after 10pm near times square')
+- 'output_schema': a JSON schema object describing what data to extract. This output_schema must have 'type': 'object', a 'properties' dictionary where each key has a 'type' (e.g. 'string', 'number') and an optional 'description', and a 'required' array listing required keys.
+
+User Prompt: {user_prompt}
+"""
+        
+        response = model.generate_content(
+            prompt,
+            generation_config=genai.GenerationConfig(
+                response_mime_type="application/json"
+            )
         )
         
-        plan_dict = json.loads(response.choices[0].message.content)
+        plan_dict = json.loads(response.text)
         search_query = plan_dict.get("search_query")
         exa_schema = plan_dict.get("output_schema")
         
     except Exception as e:
-        print(f"Error during OpenAI LLM parsing: {e}")
+        print(f"Error during Gemini LLM parsing: {e}")
         return None
     
     print("\n--- Agent Generated Plan ---")
